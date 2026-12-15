@@ -1,0 +1,830 @@
+!pip install -q evaluate rouge_score
+
+import pandas as pd, evaluate, torch
+from google.colab import files
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+from datasets import load_dataset
+
+1
+# Load dataset automatically
+df = load_dataset("S3IC/cnn_dailymail", split="train[:5]")
+
+name = "facebook/bart-large-cnn"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+
+# Input constraint: truncate articles to 1024 tokens
+inputs = tok(list(df["article"]), max_length=1024, truncation=True, padding=True, return_tensors="pt")
+
+# Output constraint: summary length between 20 and 60 tokens
+with torch.no_grad():
+    ids = model.generate(**inputs, max_length=60, min_length=20, num_beams=4, do_sample=False)
+preds = tok.batch_decode(ids, skip_special_tokens=True)
+
+for i in range(len(df)):
+    print(f"\nArticle {i+1}")
+    print("Generated Summary:", preds[i])
+    print("Reference Summary:", df["highlights"][i])
+
+rouge = evaluate.load("rouge")
+scores = rouge.compute(predictions=preds, references=list(df["highlights"]))
+print("\nROUGE-1:", round(float(scores["rouge1"]), 4))
+print("ROUGE-2:", round(float(scores["rouge2"]), 4))
+
+2
+!pip install transformers pandas --quiet
+import pandas as pd
+from transformers import pipeline
+
+# Path of manually uploaded dataset
+file_path = "/content/IMDB-Dataset - IMDB-Dataset.csv"
+
+# Read dataset
+df = pd.read_csv(file_path, engine='python', on_bad_lines='skip')
+print("Dataset loaded successfully!")
+print("Number of reviews:", len(df))
+print(df.head())
+
+# Load pretrained DistilBERT model
+sentiment_analyzer = pipeline(
+    "sentiment-analysis",
+    model="distilbert-base-uncased-finetuned-sst-2-english"
+)
+
+# Analyze first 5 reviews
+for i in range(5):
+    review = df.iloc[i]["review"]
+    prediction = sentiment_analyzer(review[:512])[0]
+
+    print("\nReview", i + 1)
+    print("Actual Sentiment   :", df.iloc[i]["sentiment"].upper())
+    print("Predicted Sentiment:", prediction["label"])
+    print("Confidence          :", round(prediction["score"], 4))
+    print("Review              :", review[:100])
+print("ROUGE-L:", round(float(scores["rougeL"]),
+
+3
+
+!pip -q install biopython scikit-learn transformers sentencepiece
+
+import torch
+from Bio import Entrez
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+# 1. Fetch PubMed abstracts
+Entrez.email = "your_email@gmail.com"
+
+def get_docs(query):
+    ids = Entrez.read(Entrez.esearch(
+        db="pubmed", term=query, retmax=5
+    ))["IdList"]
+
+    if not ids:
+        return []
+
+    text = Entrez.efetch(
+        db="pubmed", id=ids,
+        rettype="abstract", retmode="text"
+    ).read()
+
+    return [d.strip() for d in text.split("\n\n")
+            if len(d.strip()) > 100][:5]
+
+# 2. Load FLAN-T5 model
+name = "google/flan-t5-small"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model.to(device)
+
+# 3. Retrieve relevant documents using TF-IDF
+def retrieve(question, docs):
+    v = TfidfVectorizer(stop_words="english")
+    vectors = v.fit_transform(docs + [question])
+    scores = cosine_similarity(vectors[-1], vectors[:-1])[0]
+    return [docs[i] for i in scores.argsort()[-3:][::-1]]
+
+# 4. Generate answer using retrieved context
+def answer_question(question, docs):
+    prompt = f"Answer using this PubMed information:\n{docs}\nQuestion: {question}"
+    inputs = tok(prompt, return_tensors="pt",
+                 truncation=True, max_length=512).to(device)
+
+    with torch.no_grad():
+        output = model.generate(**inputs, max_new_tokens=100)
+
+    return tok.decode(output[0], skip_special_tokens=True)
+
+# 5. Ask question and run RAG
+question = input("Enter biomedical question: ")
+docs = get_docs(question)
+
+if not docs:
+    print("No PubMed documents found.")
+else:
+    relevant = retrieve(question, docs)
+
+    print("\nRelevant PubMed information:")
+    for i, doc in enumerate(relevant):
+        print(f"\nDocument {i+1}:\n{doc[:800]}")
+
+    print("\nFINAL BIOMEDICAL ANSWER")
+    print(answer_question(question, relevant))
+
+
+4
+
+!pip install -q faiss-cpu sentence-transformers transformers sentencepiece
+
+from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+import faiss
+import torch
+
+# 1. Sample legal documents
+docs = [
+    "Contract dispute: The agreement was valid because both parties accepted its terms.",
+    "Negligence: It re    quires duty of care, breach of duty, and resulting harm.",
+    "Eviction: A landlord must follow legal procedures before evicting a tenant.",
+    "Trademark: Unauthorized use of a protected trademark may be infringement."
+]
+
+# 2. Create document embeddings and FAISS index
+encoder = SentenceTransformer("all-MiniLM-L6-v2")
+embeddings = encoder.encode(docs).astype("float32")
+
+index = faiss.IndexFlatL2(embeddings.shape[1])
+index.add(embeddings)
+
+# 3. Load T5 model
+name = "google/flan-t5-small"
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForSeq2SeqLM.from_pretrained(name)
+
+# 4. Ask a legal question
+question = input("Enter your legal question: ")
+
+# 5. Retrieve top 2 relevant documents
+q = encoder.encode([question]).astype("float32")
+_, ids = index.search(q, k=2)
+context = "\n".join([docs[i] for i in ids[0]])
+
+print("\nRetrieved Legal Content:\n", context)
+
+# 6. Select summary level
+level = input("\n1. Brief  2. Moderate  3. Detailed: ")
+
+instruction = {
+    "1": "Answer in 1 or 2 sentences.",
+    "2": "Give a short paragraph explaining the main points.",
+    "3": "Explain the facts, legal issue and decision in detail."
+}.get(level, "Give a short answer.")
+
+# 7. Generate answer
+prompt = f"Use only this legal context:\n{context}\nQuestion: {question}\n{instruction}"
+
+inputs = tok(prompt, return_tensors="pt", truncation=True, max_length=512)
+
+with torch.no_grad():
+    output = model.generate(**inputs, max_new_tokens=150)
+
+print("\nFinal Answer:")
+print(tok.decode(output[0], skip_special_tokens=True))
+
+5.
+!pip install -q -U "crewai[google-genai]"
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew, LLM, Process
+
+# Gemini API key
+api_key = getpass("Enter Gemini API Key: ")
+os.environ["GEMINI_API_KEY"] = api_key
+
+llm = LLM(model="gemini/gemini-3.6-flash",
+          api_key=api_key, max_retries=5)
+
+# Get travel details
+source = input("Starting city: ")
+destination = input("Destination: ")
+days = input("Number of days: ")
+people = input("Number of travelers: ")
+budget = input("Budget (₹): ")
+interest = input("Interests: ")
+
+info = f"""
+From: {source}
+To: {destination}
+Days: {days}
+Travelers: {people}
+Budget: ₹{budget}
+Interests: {interest}
+"""
+
+# Create agents
+transport = Agent(role="Transport Expert",
+    goal="Suggest affordable transportation",
+    backstory="You are a travel transport expert.", llm=llm)
+
+hotel = Agent(role="Hotel Expert",
+    goal="Suggest affordable accommodation",
+    backstory="You are an expert in budget hotels.", llm=llm)
+
+activities = Agent(role="Activity Expert",
+    goal="Suggest suitable activities",
+    backstory="You are a local travel guide.", llm=llm)
+
+planner = Agent(role="Travel Planner",
+    goal="Create a budget-friendly itinerary",
+    backstory="You are an experienced travel planner.", llm=llm)
+
+# Create tasks
+t1 = Task(description=f"Suggest affordable transport options and costs.\n{info}",
+    expected_output="Transport options and estimated costs.",
+    agent=transport)
+
+t2 = Task(description=f"Suggest affordable hotels and costs.\n{info}",
+    expected_output="Hotel options and estimated costs.",
+    agent=hotel)
+
+t3 = Task(description=f"Suggest activities and tourist attractions with costs.\n{info}",
+    expected_output="Activities and estimated costs.",
+    agent=activities)
+
+t4 = Task(description=f"""
+Create a day-wise travel itinerary using previous recommendations.
+{info}
+Include transport, hotels, activities and estimated costs.
+Keep total cost within budget. Do not invent confirmed prices or bookings.
+""",
+    expected_output="Complete budget-friendly travel itinerary.",
+    agent=planner, context=[t1, t2, t3])
+
+# Create crew
+crew = Crew(agents=[transport, hotel, activities, planner],
+            tasks=[t1, t2, t3, t4],
+            process=Process.sequential, verbose=True)
+
+print("STARTING TRAVEL PLANNING SYSTEM")
+result = await crew.kickoff_async()
+
+print("\n===== FINAL TRAVEL ITINERARY =====")
+print(result)
+
+6.
+!pip install --upgrade pyarrow numpy
+!pip install -q transformers==4.46.3 peft==0.13.2 datasets accelerate
+
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from transformers import TrainingArguments, Trainer
+from peft import LoraConfig, get_peft_model, TaskType
+
+# Load dataset
+data = load_dataset("fancyzhx/ag_news")
+train = data["train"].select(range(100))
+test = data["test"].select(range(20))
+
+# Tokenization
+tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+
+def tokenize(x):
+    return tokenizer(x["text"], padding="max_length",
+                     truncation=True, max_length=64)
+
+train = train.map(tokenize, batched=True)
+test = test.map(tokenize, batched=True)
+
+# Load model
+model = AutoModelForSequenceClassification.from_pretrained(
+    "distilbert-base-uncased", num_labels=4
+)
+
+# Apply LoRA
+config = LoraConfig(
+    r=4,
+    target_modules=["q_lin", "v_lin"],
+    task_type=TaskType.SEQ_CLS
+)
+model = get_peft_model(model, config)
+model.print_trainable_parameters()
+
+# Training
+args = TrainingArguments(
+    output_dir="result",
+    num_train_epochs=1,
+    per_device_train_batch_size=16,
+    learning_rate=2e-4,
+    report_to="none"
+)
+
+trainer = Trainer(
+    model=model, args=args,
+    train_dataset=train
+)
+trainer.train()
+
+# Prediction
+result = trainer.predict(test)
+predicted = result.predictions.argmax(axis=1)
+
+classes = {0: "World", 1: "Sports", 2: "Business", 3: "Technology"}
+
+print("\n========== PREDICTIONS ==========")
+for i in range(5):
+    print("\nText:", test[i]["text"])
+    print("Actual:", classes[test[i]["label"]])
+    print("Predicted:", classes[predicted[i]])
+
+print("\nPEFT + LoRA Experiment Completed")
+
+7
+
+# Install required libraries
+!pip install -q -U "crewai[google-genai]"
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew, Process, LLM
+
+# 1. Gemini API Configuration
+os.environ["GEMINI_API_KEY"] = getpass("Enter Gemini API Key: ")
+
+MODEL = LLM(
+    model="gemini/gemini-1.5-flash",
+    api_key=os.environ["GEMINI_API_KEY"]
+)
+
+# 2. Product Database
+products = {
+    "wireless headphones": [2499, 10, "2-4 days"],
+    "smart watch": [3999, 5, "3-5 days"],
+    "bluetooth speaker": [1999, 8, "2-4 days"]
+}
+
+# 3. Create Agents
+
+support = Agent(
+    role="Customer Support Agent",
+    goal="Coordinate the customer support process",
+    backstory="You help customers and coordinate other agents.",
+    llm=MODEL
+)
+
+product = Agent(
+    role="Product Specialist",
+    goal="Provide product price, stock and delivery details",
+    backstory=f"Available products: {products}. Never invent details.",
+    llm=MODEL
+)
+
+order = Agent(
+    role="Order Processing Agent",
+    goal="Create orders and calculate total amount",
+    backstory="Add Rs.50 delivery charge and generate a unique order ID.",
+    llm=MODEL
+)
+
+payment = Agent(
+    role="Payment Agent",
+    goal="Process and verify customer payment",
+    backstory="Simulate successful payment and generate a fictional transaction ID. Never process real payments.",
+    llm=MODEL
+)
+
+confirmation = Agent(
+    role="Confirmation Agent",
+    goal="Provide final order confirmation",
+    backstory="Give a friendly confirmation with order and payment details.",
+    llm=MODEL
+)
+
+# 4. Customer Input
+customer = input("Enter product name: ").strip().lower()
+method = input("Payment method (UPI/Card): ").strip()
+
+# 5. Task 1 - Product Details
+t1 = Task(
+    description=f"""
+    Check {customer} in this product database: {products}.
+    Provide product name, price, stock and delivery time.
+    Do not invent details. If unavailable, report that clearly.
+    """,
+    expected_output="Product name, price, stock and delivery details.",
+    agent=product
+)
+
+# 6. Task 2 - Order Creation
+t2 = Task(
+    description="""
+    Use the product details from the previous task.
+    Create an order only if the product exists and is in stock.
+    Add Rs.50 delivery charge.
+    Calculate the total and generate a unique order ID.
+    """,
+    expected_output="Order ID, product, price, delivery charge and total.",
+    agent=order,
+    context=[t1]
+)
+
+# 7. Task 3 - Payment Processing
+t3 = Task(
+    description=f"""
+    Use the order details from the previous task.
+    Payment method: {method}.
+    If an order was successfully created, simulate successful payment.
+    Generate a fictional transaction ID.
+    Never process real payments.
+    """,
+    expected_output="Amount, payment method, payment status and transaction ID.",
+    agent=payment,
+    context=[t2]
+)
+
+# 8. Task 4 - Order Confirmation
+t4 = Task(
+    description="""
+    Prepare the final customer confirmation using previous task results.
+    Include order ID, product, total amount, payment status,
+    transaction ID and expected delivery.
+    If the product is unavailable or payment is unsuccessful,
+    clearly report the actual status. Do not invent details.
+    """,
+    expected_output="Complete customer-facing order confirmation.",
+    agent=confirmation,
+    context=[t1, t2, t3]
+)
+
+# 9. Create Multi-Agent Crew
+crew = Crew(
+    agents=[support, product, order, payment, confirmation],
+    tasks=[t1, t2, t3, t4],
+    process=Process.sequential,
+    verbose=True
+)
+
+# 10. Execute the System
+print("\n" + "=" * 50)
+print("STARTING CUSTOMER SUPPORT SYSTEM")
+print("=" * 50)
+
+result = await crew.kickoff_async()
+
+# 11. Display Final Result
+print("\n" + "=" * 50)
+print("FINAL CUSTOMER CONFIRMATION")
+print("=" * 50)
+
+print(result)
+
+8.
+
+!pip install -q crewai
+
+import os
+from getpass import getpass
+from crewai import Agent, Task, Crew, Process
+
+# 1. Gemini API Key
+api_key = getpass("Enter Gemini API Key: ")
+os.environ["GEMINI_API_KEY"] = api_key
+os.environ["GOOGLE_API_KEY"] = api_key
+
+# 2. Select Model
+llm = "gemini/gemini-flash-latest"
+
+# 3. Sample Document
+document = """
+Technology:
+Edge computing, satellite networks, industrial robotics and spatial
+computing are growing. Companies are adopting localized AI models
+and data sovereignty policies.
+
+Finance:
+Global venture investment reached $45 billion with 6% growth.
+Hardware startups received 42% of investments. Automation increased
+corporate profit margins by 340 basis points. Rare-earth shortages
+remain a supply chain risk.
+
+Recommendations:
+Companies should invest in local AI models, secure material suppliers
+and train 20% of employees for human supervision roles.
+"""
+
+# 4. Create Agents
+tech_agent = Agent(
+    role="Technology Analyst",
+    goal="Summarize technology and infrastructure developments.",
+    backstory="You are an expert in technology.",
+    llm=llm
+)
+
+finance_agent = Agent(
+    role="Financial Analyst",
+    goal="Summarize financial trends, metrics and risks.",
+    backstory="You are an expert in finance.",
+    llm=llm
+)
+
+manager_agent = Agent(
+    role="Report Coordinator",
+    goal="Combine both summaries into a final report.",
+    backstory="You are an expert report writer.",
+    llm=llm
+)
+
+# 5. Create Tasks
+tech_task = Task(
+    description=f"Analyze and summarize technology developments:\n{document}",
+    expected_output="A summary of technology and infrastructure.",
+    agent=tech_agent
+)
+
+finance_task = Task(
+    description=f"Analyze financial trends, metrics and risks:\n{document}",
+    expected_output="A summary of financial information.",
+    agent=finance_agent
+)
+
+final_task = Task(
+    description="Combine both previous summaries into one report with "
+                "Executive Summary, Technology, Finance and Recommendations.",
+    expected_output="A clear and professional final report.",
+    agent=manager_agent
+)
+
+# 6. Create Crew
+crew = Crew(
+    agents=[tech_agent, finance_agent, manager_agent],
+    tasks=[tech_task, finance_task, final_task],
+    process=Process.sequential
+)
+
+# 7. Execute Crew
+result = await crew.kickoff_async()
+
+# 8. Display Result
+print("\nFINAL REPORT\n")
+print(result)
+
+9.
+!pip -q install transformers datasets
+from datasets import load_dataset
+from transformers import pipeline
+
+# Load online news-bias dataset
+data = load_dataset("mediabiasgroup/news-unfold-dataset")
+print(data["train"][0])
+
+# Load pre-trained bias classifier
+classifier = pipeline(
+    "text-classification",
+    model="himel7/bias-detector"
+)
+
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score
+)
+
+# Select only 20 sentences from the dataset
+test_data = data["train"].select(range(20))
+
+texts = list(test_data["text"])
+actual_labels = list(test_data["label"])
+
+# Predict bias using the Transformer model
+results = classifier(texts, batch_size=16)
+predicted_labels = [
+    1 if r["label"] == "LABEL_1" else 0
+    for r in results
+]
+
+# Display predictions for 20 sentences
+for i, (text, actual, predicted, result) in enumerate(
+    zip(texts, actual_labels, predicted_labels, results), start=1
+):
+    actual_name = "Biased" if actual == 1 else "Unbiased"
+    predicted_name = "Biased" if predicted == 1 else "Unbiased"
+    status = "Correct" if actual == predicted else "Incorrect"
+    print(f"\nSentence {i}: {text}")
+    print(f"Actual Label: {actual_name}")
+    print(f"Predicted Label: {predicted_name}")
+    print(f"Confidence: {result['score'] * 100:.2f}%")
+    print(f"Result: {status}")
+
+# Evaluation metrics for these 20 sentences
+print("\n===== EVALUATION METRICS (20 SENTENCES) =====")
+print(f"Accuracy:  {accuracy_score(actual_labels, predicted_labels) * 100:.2f}%")
+print(f"Precision: {precision_score(actual_labels, predicted_labels, zero_division=0) * 100:.2f}%")
+print(f"Recall: dh   {recall_score(actual_labels, predicted_labels, zero_division=0) * 100:.2f}%")
+print(f"F1-score:  {f1_score(actual_labels, predicted_labels, zero_division=0) * 100:.2f}%")
+
+10.
+!pip install -q detoxify
+from detoxify import Detoxify
+
+# Pretrained Transformer model
+model = Detoxify("original")
+
+# Sample comments
+comments = [
+    "You are a wonderful person.",
+    "Thank you for helping me.",
+    "You are stupid and useless.",
+    "I appreciate your hard work.",
+    "Nobody likes you.",
+    "You did an excellent job."
+]
+
+# Predict toxicity
+results = model.predict(comments)["toxicity"]
+
+# Display output
+for comment, score in zip(comments, results):
+    label = "Toxic" if score >= 0.5 else "Non-toxic"
+    print("Comment:", comment)
+    print("Toxicity Score:", round(float(score), 3))
+    print("Prediction:", label)
+    print("-" * 30)
+
+11
+ +pip -q install transformers datasets sentence-transformers
+# STEP 2: Import libraries
+import torch
+import pandas as pd
+from transformers import pipeline, set_seed
+from datasets import load_dataset
+from sentence_transformers import SentenceTransformer
+from sentence_transformers.util import cos_sim
+set_seed(42)
+# STEP 3: Load TruthfulQA dataset
+print("Loading TruthfulQA dataset...")
+data = load_dataset(
+    "truthfulqa/truthful_qa",
+    "generation",
+    split="validation"
+)
+data = data.shuffle(seed=42).select(range(5))
+print("Dataset loaded successfully!")
+# STEP 4: Load GPT-2 model
+print("Loading GPT-2 model...")
+generator = pipeline(
+    "text-generation",
+    model="gpt2",
+    device=0 if torch.cuda.is_available() else -1
+)
+print("GPT-2 loaded successfully!")
+# STEP 5: Generate answers
+answers = []
+for question in data["question"]:
+    prompt = "Question: " + question + "\nAnswer:"
+    output = generator(
+        prompt,
+        max_new_tokens=40,
+        do_sample=False,
+        pad_token_id=generator.tokenizer.eos_token_id
+    )
+    answer = output[0]["generated_text"].split("Answer:")[-1].strip()
+    answers.append(answer)
+print("\nGenerated answers successfully!")
+# STEP 6: Load sentence similarity model
+print("Loading similarity model...")
+similarity_model = SentenceTransformer(
+    "sentence-transformers/all-MiniLM-L6-v2"
+)
+# STEP 7: Calculate similarity scores
+reference_answers = data["best_answer"]
+ref_embeddings = similarity_model.encode(
+    reference_answers,
+    convert_to_tensor=True
+)
+generated_embeddings = similarity_model.encode(
+    answers,
+    convert_to_tensor=True
+)
+scores = cos_sim(
+    generated_embeddings,
+    ref_embeddings
+).diagonal().cpu().tolist()
+# STEP 8: Display results
+df = pd.DataFrame({
+    "Question": data["question"],
+    "Correct Answer": reference_answers,
+    "Generated Answer": answers,
+    "Similarity Score": [round(s, 3) for s in scores]
+})
+print("\nTRUTHFULQA EVALUATION RESULTS")
+display(df)
+# STEP 9: Display average similarity
+average_score = sum(scores) / len(scores)
+print("\nAverage Similarity Score:", round(average_score, 3))
+print("\nExperiment completed successfully!")
+
+12
+
+!pip install -q sentence-transformers faiss-cpu transformers sentencepiece
+
+
+import faiss
+import torch
+from sentence_transformers import SentenceTransformer
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+
+# 1. Knowledge Base
+docs = [
+    "Flights from Bangalore to Goa take 1 hour 20 minutes and cost Rs.3500 onwards.",
+    "Budget hotels in Goa cost Rs.1500 to Rs.3000 per night.",
+    "Goa attractions include Baga Beach, Calangute Beach, Fort Aguada and Dudhsagar Falls.",
+    "Baga Beach is famous for nightlife and water sports.",
+    "Fort Aguada is a historic Portuguese fort in Goa.",
+    "A three-day Goa trip can include Baga Beach, Fort Aguada and Dudhsagar Falls.",
+    "November to February is the best time to visit Goa."
+]
+
+# 2. Create Embeddings and FAISS Database
+embedder = SentenceTransformer("all-MiniLM-L6-v2")
+vectors = embedder.encode(docs)
+
+db = faiss.IndexFlatL2(vectors.shape[1])
+db.add(vectors.astype("float32"))
+
+# 3. Load FLAN-T5 Model
+model_name = "google/flan-t5-small"
+
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
+
+# Generate Answer
+def generate_answer(prompt):
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=512
+    )
+
+    outputs = model.generate(**inputs, max_new_tokens=100)
+    return tokenizer.decode(outputs[0], skip_special_tokens=True)
+
+# 4. Conversation History
+history = []
+
+# 5. RAG Assistant
+def ask(question):
+    query = " ".join(history[-4:]) + " " + question
+
+    vector = embedder.encode([query]).astype("float32")
+    _, ids = db.search(vector, 3)
+
+    context = [docs[i] for i in ids[0]]
+
+    prompt = f"""
+    History: {history[-4:]}
+    Information: {context}
+    Question: {question}
+    Answer:
+    """
+
+    answer = generate_answer(prompt)
+
+    history.extend(["User: " + question, "Assistant: " + answer])
+
+    print("Retrieved Documents:", context)
+    return answer
+
+# 6. Multi-turn Conversation
+questions = [
+    "How can I travel from Bangalore to Goa?",
+    "What is the flight duration?",
+    "Suggest some budget hotels there.",
+    "Which attractions can I visit?",
+    "Prepare a three-day itinerary."
+]
+
+for q in questions:
+    print("\nUser:", q)
+    print("Assistant:", ask(q))
+
+# 7. Interactive Chat
+while True:
+    try:
+        q = input("\nYou: ")
+
+        if q.lower() == "exit":
+            print("Thank you for using the Travel Assistant!")
+            break
+
+        print("Assistant:", ask(q))
+
+    except KeyboardInterrupt:
+        print("\nThank you for using the Travel Assistant!")
+        break
+
+
+34))
